@@ -1,0 +1,55 @@
+{
+  "tag": "cf200",
+  "clients": 200,
+  "durationS": 45,
+  "connects": 200,
+  "disconnects": 0,
+  "errors": 0,
+  "matchesStarted": 200,
+  "matchesEnded": 0,
+  "serverCpuPctAvg": 9.92,
+  "serverCpuPctMax": 12,
+  "serverRssMBAvg": 140.52,
+  "serverRssMBMax": 140.8,
+  "avgClientsInMatch": 200,
+  "stateMsgRatePerPlayerHz": 0,
+  "snapshotIntervalMs": {
+    "p50": 34.28,
+    "p95": 135.12,
+    "p99": 1329.51,
+    "max": 9698.6,
+    "over50msPct": 22.66,
+    "over100msPct": 7.24,
+    "n": 32882
+  },
+  "skippedServerTicks": 0,
+  "snapshotIntervalBucketsMs": {
+    "<=40": 22790,
+    "40-50": 2641,
+    "50-100": 5071,
+    "100-500": 1782,
+    ">500": 598
+  },
+  "inputLatencyBucketsMs": {
+    "<=50": 5455,
+    "50-100": 9692,
+    "100-200": 9027,
+    ">200": 4173
+  },
+  "inputToSnapshotLatencyMs": {
+    "p50": 94.21,
+    "p95": 299.1,
+    "p99": 1402.96,
+    "n": 28347
+  },
+  "pingRttMs": {
+    "p50": 142.76,
+    "p95": 24040.88,
+    "n": 1106
+  },
+  "bandwidthKBsPerInMatchPlayer": {
+    "serverToPlayer": 0,
+    "playerToServer": 1.36
+  },
+  "loadGenCpuNote": "load generator pinned to other CPUs"
+}

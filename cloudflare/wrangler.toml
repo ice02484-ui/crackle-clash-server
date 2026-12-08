@@ -1,0 +1,16 @@
+name = "crackle-clash"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Lobby"]
+
+[vars]
+DAILY_BUDGET = "90000"   # DO request-equivalents/day (free cap 100k); over it new players get bots
+MAX_CONN = "3000"
+ALLOWED_ORIGINS = ""

@@ -1,0 +1,30 @@
+PASS /healthz returns 200 + ok:true, protocol v2 - {"ok":true,"uptime":2,"players":0,"rooms":0,"queue":0,"matches":0,"v":2}
+PASS unknown route 404
+PASS two clients matched by quick match - room HT2H3N
+PASS opponent info + name sanitised - Alicescript
+PASS room message (public, not joinable)
+PASS full match finished with a winner - score 3-0 in 43 s, 4 rounds
+PASS snapshots carry the arena id; first arena matches the seed - seq 2>4>1>3
+PASS arena rotates between rounds exactly as the shared rotation says - rounds 4
+PASS 'round' events carry the arena id for every new round - [[2,4],[3,1],[4,3]]
+PASS both players receive the same arena sequence
+PASS power-ups reach clients with a kind (o = [x, y, k]) - 0,2,1
+PASS players picked up power-ups during the match - 3 pickups
+PASS player packets carry shield + shockwave fields (13 values)
+PASS both clients agree on the result
+PASS snapshots ~30/s - 30.0/s
+PASS inputs acknowledged (low backlog) - max unacked 5
+PASS preset emote relayed
+PASS rematch request shown to opponent
+PASS rematch keeps the same room - HT2H3N
+PASS leaver forfeits, remaining player wins
+PASS oppLeft sent
+PASS private room created and joinable - VR3G5A
+PASS joining a missing room -> noroom
+PASS friend joins private room by id -> match starts
+PASS third player -> full
+PASS private room stays open after friend leaves
+PASS another friend can join the reopened room
+PASS cancel leaves the queue - {"ok":true,"uptime":46,"players":1,"rooms":0,"queue":0,"matches":4,"v":2}
+PASS server survives garbage / oversized messages
+29/29 passed
