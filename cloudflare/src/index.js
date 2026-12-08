@@ -89,11 +89,11 @@ export class Lobby extends DurableObject {
   send(c, o) { try { if (c.ws.readyState === 1) c.ws.send(JSON.stringify(o)); } catch (e) { } }
   info(c) { return { name: c.name, rating: c.rating, skin: c.skin, trail: c.trail }; }
   roomId() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let id; do { id = ''; for (let i = 0; i < 6; i++) id += A[Math.floor(Math.random() * A.length)]; } while (this.rooms.has(id)); return id; }
-  makeRoom(priv) { const r = { id: this.roomId(), priv, players: [], match: null, rematch: new Set(), created: Date.now() }; this.rooms.set(r.id, r); return r; }
-  roomState(r) { for (const c of r.players) this.send(c, { t: 'room', id: r.id, priv: r.priv, n: r.players.length, joinable: r.priv && r.players.length < 2, opp: r.players.length === 2 ? this.info(r.players[0] === c ? r.players[1] : r.players[0]) : null }); }
+  makeRoom(priv) { const r = { id: this.roomId(), priv, mode: 'classic', host: null, players: [], match: null, rematch: new Set(), created: Date.now() }; this.rooms.set(r.id, r); return r; }
+  roomState(r) { for (const c of r.players) this.send(c, { t: 'room', id: r.id, priv: r.priv, n: r.players.length, joinable: r.priv && r.players.length < 2, mode: r.mode, host: r.players[0] === c, opp: r.players.length === 2 ? this.info(r.players[0] === c ? r.players[1] : r.players[0]) : null }); }
   joinRoom(c, r) {
     this.leaveRoom(c, false); this.unqueue(c);
-    r.players.push(c); c.room = r; r.rematch.clear(); r.players.forEach((p, i) => { p.slot = i; this.save(p); }); this.roomState(r);
+    r.players.push(c); if (r.priv && !r.host) r.host = c; c.room = r; r.rematch.clear(); r.players.forEach((p, i) => { p.slot = i; this.save(p); }); this.roomState(r);
     if (r.players.length === 2) this.startMatch(r);
   }
   leaveRoom(c) {
@@ -112,8 +112,8 @@ export class Lobby extends DurableObject {
   startMatch(r) {
     const seed = (Math.random() * 4294967295) >>> 0;
     r.rematch.clear();
-    r.match = { st: Sim.newMatch(seed), inq: [[], []], last: [{ mx: 0, my: 0, d: 0 }, { mx: 0, my: 0, d: 0 }], ack: [0, 0] };
-    r.players.forEach((c, i) => { c.slot = i; this.save(c); this.send(c, { t: 'start', you: i, room: r.id, priv: r.priv, seed, opp: this.info(r.players[1 - i]), me: this.info(c) }); });
+    r.match = { st: Sim.newMatch(seed, { mode: r.mode }), inq: [[], []], last: [{ mx: 0, my: 0, d: 0 }, { mx: 0, my: 0, d: 0 }], ack: [0, 0] };
+    r.players.forEach((c, i) => { c.slot = i; this.save(c); this.send(c, { t: 'start', you: i, room: r.id, priv: r.priv, seed, mode: r.mode, opp: this.info(r.players[1 - i]), me: this.info(c) }); });
     this.matchesPlayed++; this.ensureLoop();
   }
   endMatch(r, winner, forfeit) {
@@ -133,7 +133,18 @@ export class Lobby extends DurableObject {
     const ts = st.dirty ? Sim.tilesStr(st) : null; st.dirty = false;
     const base = { t: 's', k: st.tick, ph: st.ph, pt: Math.round(st.pt * 100) / 100, rd: st.round, sc: st.sc, rw: st.rw,
       p: st.p.map(Sim.packPlayer), ar: st.ar.id, o: st.orb ? [Math.round(st.orb.x), Math.round(st.orb.y), st.orb.k] : 0, ev: st.ev.length ? st.ev : undefined, T: ts || undefined };
-    r.players.forEach((c, i) => { base.a = m.ack[i]; this.send(c, base); });
+    r.players.forEach((c, i) => {
+      base.a = m.ack[i];
+      if (st.mode === 'classic') { this.send(c, base); return; }
+      const o = 1 - i, msg = { ...base, md: st.mode };
+      if (st.mode === 'tnt') msg.tnt = [st.holder, Math.round(st.fuse * 10) / 10, Math.round(st.imm * 10) / 10];
+      else {
+        msg.hs = [st.seeker, Math.round(st.left * 10) / 10, Math.round(st.catch[0] * 10) / 10, Math.round(st.catch[1] * 10) / 10];
+        // hide & seek: never send the hider's position to the seeker while the seeker cannot see them (no cheating by reading the network)
+        if (i === st.seeker && st.ph !== 'over' && st.ph !== 'end' && !Sim.canSee(st, i, o)) { msg.p = base.p.slice(); msg.p[o] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; msg.hv = 1; }
+      }
+      this.send(c, msg);
+    });
     st.ev = [];
     if (st.ph === 'end') { m.done = true; for (const c of r.players) this.send(c, { t: 'end', w: st.winner, sc: st.sc, forfeit: false }); }
     return true;
@@ -161,9 +172,10 @@ export class Lobby extends DurableObject {
       for (let j = i + 1; j < q.length; j++) {
         const b = q[j]; if (!b) continue;
         const win = 150 + (now - Math.min(a.qAt, b.qAt)) / 1000 * 120;
+        if ((a.qMode || 'classic') !== (b.qMode || 'classic')) continue;   // queues are per game mode
         const d = Math.abs(a.rating - b.rating); if (d <= win && d < bd) { bd = d; best = j; }
       }
-      if (best >= 0) { const b = q[best]; q[i] = q[best] = null; const r = this.makeRoom(false); this.joinRoom(a, r); this.joinRoom(b, r); }
+      if (best >= 0) { const b = q[best]; q[i] = q[best] = null; const r = this.makeRoom(false); r.mode = a.qMode || 'classic'; this.joinRoom(a, r); this.joinRoom(b, r); }
     }
     this.queue = this.queue.filter(Boolean);
   }
@@ -188,13 +200,18 @@ export class Lobby extends DurableObject {
       case 'queue':
         if (this.over()) { this.send(c, { t: 'err', code: 'busy' }); break; }
         if (c.room) this.leaveRoom(c);
+        c.qMode = Sim.normMode(m.mode);
         if (!this.queue.includes(c)) { c.qAt = now; this.queue.push(c); }
         this.send(c, { t: 'queued' }); this.matchmake(); if (this.queue.length) this.ensureLoop();
         break;
       case 'cancel': this.unqueue(c); break;
       case 'create': {
         if (this.over()) { this.send(c, { t: 'err', code: 'busy' }); break; }
-        this.unqueue(c); this.leaveRoom(c); this.joinRoom(c, this.makeRoom(true)); break;
+        this.unqueue(c); this.leaveRoom(c); const nr = this.makeRoom(true); nr.mode = Sim.normMode(m.mode); this.joinRoom(c, nr); break;
+      }
+      case 'mode': {   // private room: only the host picks the mode, only while waiting for the friend
+        const r = c.room; if (!r || !r.priv || r.host !== c || r.players.length !== 1 || (r.match && !r.match.done)) break;
+        r.mode = Sim.normMode(m.mode); this.roomState(r); break;
       }
       case 'join': {
         const id = String(m.room || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);

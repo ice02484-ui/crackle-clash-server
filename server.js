@@ -29,13 +29,13 @@ function roomId() {
 function info(c) { return { name: c.name, rating: c.rating, skin: c.skin, trail: c.trail }; }
 
 /* ---------- rooms ---------- */
-function makeRoom(priv) { const r = { id: roomId(), priv, players: [], match: null, rematch: new Set(), created: Date.now() }; rooms.set(r.id, r); return r; }
+function makeRoom(priv) { const r = { id: roomId(), priv, mode: 'classic', host: null, players: [], match: null, rematch: new Set(), created: Date.now() }; rooms.set(r.id, r); return r; }
 function roomState(r) {
-  for (const c of r.players) send(c, { t: 'room', id: r.id, priv: r.priv, n: r.players.length, joinable: r.priv && r.players.length < 2, opp: r.players.length === 2 ? info(r.players[0] === c ? r.players[1] : r.players[0]) : null });
+  for (const c of r.players) send(c, { t: 'room', id: r.id, priv: r.priv, n: r.players.length, joinable: r.priv && r.players.length < 2, mode: r.mode, host: r.players[0] === c, opp: r.players.length === 2 ? info(r.players[0] === c ? r.players[1] : r.players[0]) : null });
 }
 function joinRoom(c, r) {
   leaveRoom(c, false); unqueue(c);
-  r.players.push(c); c.room = r; r.rematch.clear(); roomState(r);
+  r.players.push(c); if (r.priv && !r.host) r.host = c; c.room = r; r.rematch.clear(); roomState(r);
   if (r.players.length === 2) startMatch(r);
 }
 function leaveRoom(c, notify = true) {
@@ -54,8 +54,8 @@ function unqueue(c) { queue = queue.filter(x => x !== c); }
 function startMatch(r) {
   const seed = (Math.random() * 4294967295) >>> 0;
   r.rematch.clear();
-  r.match = { st: Sim.newMatch(seed), inq: [[], []], last: [{ mx: 0, my: 0, d: 0 }, { mx: 0, my: 0, d: 0 }], ack: [0, 0], sentTiles: '' };
-  r.players.forEach((c, i) => { c.slot = i; send(c, { t: 'start', you: i, room: r.id, priv: r.priv, seed, opp: info(r.players[1 - i]), me: info(c) }); });
+  r.match = { st: Sim.newMatch(seed, { mode: r.mode }), inq: [[], []], last: [{ mx: 0, my: 0, d: 0 }, { mx: 0, my: 0, d: 0 }], ack: [0, 0], sentTiles: '' };
+  r.players.forEach((c, i) => { c.slot = i; send(c, { t: 'start', you: i, room: r.id, priv: r.priv, seed, mode: r.mode, opp: info(r.players[1 - i]), me: info(c) }); });
   matchesPlayed++;
 }
 function endMatch(r, winner, forfeit) {
@@ -79,7 +79,18 @@ function tickRoom(r) {
   const ts = st.dirty ? Sim.tilesStr(st) : null; st.dirty = false;
   const base = { t: 's', k: st.tick, ph: st.ph, pt: Math.round(st.pt * 100) / 100, rd: st.round, sc: st.sc, rw: st.rw,
     p: st.p.map(Sim.packPlayer), ar: st.ar.id, o: st.orb ? [Math.round(st.orb.x), Math.round(st.orb.y), st.orb.k] : 0, ev: st.ev.length ? st.ev : undefined, T: ts || undefined };
-  r.players.forEach((c, i) => { base.a = m.ack[i]; send(c, base); });
+  r.players.forEach((c, i) => {
+    base.a = m.ack[i];
+    if (st.mode === 'classic') { send(c, base); return; }
+    const o = 1 - i, msg = { ...base, md: st.mode };
+    if (st.mode === 'tnt') msg.tnt = [st.holder, Math.round(st.fuse * 10) / 10, Math.round(st.imm * 10) / 10];
+    else {
+      msg.hs = [st.seeker, Math.round(st.left * 10) / 10, Math.round(st.catch[0] * 10) / 10, Math.round(st.catch[1] * 10) / 10];
+      // hide & seek: never send the hider's position to the seeker while the seeker cannot see them (no cheating by reading the network)
+      if (i === st.seeker && st.ph !== 'over' && st.ph !== 'end' && !Sim.canSee(st, i, o)) { msg.p = base.p.slice(); msg.p[o] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; msg.hv = 1; }
+    }
+    send(c, msg);
+  });
   st.ev = [];
   if (st.ph === 'end') { m.done = true; for (const c of r.players) send(c, { t: 'end', w: st.winner, sc: st.sc, forfeit: false }); }
 }
@@ -95,9 +106,10 @@ function matchmake() {
     for (let j = i + 1; j < queue.length; j++) {
       const b = queue[j]; if (!b) continue;
       const win = 150 + (now - Math.min(a.qAt, b.qAt)) / 1000 * 120;   // rating window widens while waiting
+      if ((a.qMode || 'classic') !== (b.qMode || 'classic')) continue;   // queues are per game mode
       const d = Math.abs(a.rating - b.rating); if (d <= win && d < bd) { bd = d; best = j; }
     }
-    if (best >= 0) { const b = queue[best]; queue[i] = queue[best] = null; const r = makeRoom(false); joinRoom(a, r); joinRoom(b, r); }
+    if (best >= 0) { const b = queue[best]; queue[i] = queue[best] = null; const r = makeRoom(false); r.mode = a.qMode || 'classic'; joinRoom(a, r); joinRoom(b, r); }
   }
   queue = queue.filter(Boolean);
 }
@@ -122,11 +134,16 @@ function onMsg(c, raw) {
       break;
     case 'queue':
       if (c.room) leaveRoom(c);
+      c.qMode = Sim.normMode(m.mode);
       if (!queue.includes(c)) { c.qAt = now; queue.push(c); }
       send(c, { t: 'queued' }); matchmake();
       break;
     case 'cancel': unqueue(c); break;
-    case 'create': { unqueue(c); leaveRoom(c); const r = makeRoom(true); joinRoom(c, r); break; }
+    case 'create': { unqueue(c); leaveRoom(c); const r = makeRoom(true); r.mode = Sim.normMode(m.mode); joinRoom(c, r); break; }
+    case 'mode': {   // private room: only the host picks the mode, only while waiting for the friend
+      const r = c.room; if (!r || !r.priv || r.host !== c || r.players.length !== 1 || (r.match && !r.match.done)) return;
+      r.mode = Sim.normMode(m.mode); roomState(r); break;
+    }
     case 'join': {
       const id = String(m.room || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
       const r = rooms.get(id);
