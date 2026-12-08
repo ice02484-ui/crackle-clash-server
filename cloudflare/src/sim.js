@@ -97,8 +97,7 @@ function setupMode(st) {
   const md = st.mode;
   st.walls = md === 'hide' ? HIDE_WALLS : []; st.bushes = md === 'hide' ? HIDE_BUSHES : [];
   if (md === 'classic') return;
-  if (md === 'tnt') {   // always the full classic floor
-    st.ar = ARENAS[0]; for (let i = 0; i < NT; i++) st.tiles[i] = 0; st.tt.fill(0); st.dirty = true;
+  if (md === 'tnt') {   // rotates through all arenas exactly like Classic (applyArena already ran for this round)
     st.holder = ((st.seed0 >>> 3) + st.round) & 1; st.fuse = TNT_FUSE; st.imm = 0;
   } else {
     st.ar = ARENAS[0]; for (let i = 0; i < NT; i++) st.tiles[i] = 0; st.tt.fill(0); st.dirty = true;
@@ -401,6 +400,35 @@ function planSneak(st, me, op, mem) {
 }
 const angDiff = (a, b) => { let d = a - b; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; };
 // 16 candidate directions; pick the one that best matches the goal and stays on solid floor (steering / obstacle avoidance)
+// Tile graph (6 neighbours) + shortest path over solid tiles. Used by the TNT bot to go around holes / gaps.
+const TILE_NB = TILES.map(t => [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]].map(d => TILES.findIndex(u => u.q === t.q + d[0] && u.r === t.r + d[1])).filter(i => i >= 0));
+function tileSolid(st, i) { return i >= 0 && st.tiles[i] !== 2; }
+function tilePath(st, from, to) {   // BFS; returns list of tile indices from `from` to `to`, or null
+  if (from < 0 || to < 0) return null;
+  if (from === to) return [from];
+  const prev = new Int16Array(NT).fill(-2); prev[from] = -1; const q = [from];
+  for (let h = 0; h < q.length; h++) {
+    const c = q[h];
+    for (const n of TILE_NB[c]) if (prev[n] === -2 && tileSolid(st, n)) { prev[n] = c; if (n === to) { const out = [n]; let k = c; while (k >= 0) { out.push(k); k = prev[k]; } return out.reverse(); } q.push(n); }
+  }
+  return null;
+}
+// true if every point on the segment (with a small margin for the body) is on solid floor
+function segSolid(st, x0, y0, x1, y1) {
+  const d = Math.hypot(x1 - x0, y1 - y0), n = Math.max(1, Math.ceil(d / 10));
+  for (let k = 0; k <= n; k++) { const x = x0 + (x1 - x0) * k / n, y = y0 + (y1 - y0) * k / n; if (!solidAt(st, x, y)) return false; }
+  return true;
+}
+function safeTileNear(st, x, y) {   // closest solid tile (prefer tiles whose neighbours are solid too)
+  let best = -1, bs = -1e9;
+  for (let i = 0; i < NT; i++) {
+    if (st.tiles[i] === 2) continue;
+    const t = TILES[i]; let nb = 0; for (const n of TILE_NB[i]) if (st.tiles[n] !== 2) nb++;
+    let sc = nb * 25 - Math.hypot(t.x - x, t.y - y) - (st.tiles[i] === 1 ? 30 : 0);
+    if (sc > bs) { bs = sc; best = i; }
+  }
+  return best;
+}
 function steer(st, me, gx, gy, look = 70) {
   const ga = Math.atan2(gy - me.y, gx - me.x); let best = null, bs = -1e9;
   for (let k = 0; k < 16; k++) {
@@ -526,13 +554,48 @@ function modeBot(st, i, skill, mem) {
     }
   }
   // survival first: if sliding toward an edge, brake / head inward
-  if (edgeDanger(st, me)) { const rr = Math.hypot(me.x, me.y) || 1; tx = me.x - me.x / rr * 150; ty = me.y - me.y / rr * 150; wantDash = false; }
+  if (edgeDanger(st, me)) { const rr = Math.hypot(me.x, me.y) || 1; tx = me.x - me.x / rr * 150; ty = me.y - me.y / rr * 150; wantDash = false;
+    if (st.mode === 'tnt' && !solidAt(st, 0, 0)) { const sv = safeTileNear(st, me.x, me.y); if (sv >= 0) { tx = TILES[sv].x; ty = TILES[sv].y; } } }   // donut: the middle is a hole
   if (st.mode === 'tnt' && st.holder === i) {   // the TNT holder must not chase the rival off the edge: aim at a point that is safely inside
     const rr = Math.hypot(tx, ty); if (rr > 175) { tx *= 175 / rr; ty *= 175 / rr; }
     if (wantDash) { const dl = Math.hypot(op.x - me.x, op.y - me.y) || 1; const ex = me.x + (op.x - me.x) / dl * 130, ey = me.y + (op.y - me.y) / dl * 130; const t = tileAt(ex, ey); if (t < 0 || st.tiles[t] !== 0) wantDash = false; }
   }
+  if (st.mode === 'tnt') {   // arenas with holes / gaps: follow a path over solid tiles and brake before holes
+    const myT = tileAt(me.x, me.y);
+    // 1) momentum: if we keep sliding the way we move we leave the floor -> steer to the safest reachable tile instead
+    const sp0 = Math.hypot(me.vx, me.vy);
+    if (st.ar.id === 2 && sp0 > 30 && myT >= 0) {
+      const va = Math.atan2(me.vy, me.vx), look = Math.min(170, sp0 * .55 + 30);
+      let bad = false;
+      for (let r = 12; r <= look; r += 12) if (!solidAt(st, me.x + Math.cos(va) * r, me.y + Math.sin(va) * r)) { bad = true; break; }
+      if (bad) { const sv = safeTileNear(st, me.x, me.y); if (sv >= 0) { tx = TILES[sv].x; ty = TILES[sv].y; wantDash = false; } }
+    }
+    // 2) route: if the straight line to the goal crosses a hole, aim at the next tile of the shortest solid path
+    if (!tileSolid(st, tileAt(tx, ty))) {   // goal is off the floor: pull it back to the last solid point on the way there
+      const gx = tx - me.x, gy = ty - me.y, gl = Math.hypot(gx, gy) || 1; let lx = me.x, ly = me.y;
+      for (let r = 8; r <= gl; r += 8) { const x = me.x + gx / gl * r, y = me.y + gy / gl * r; if (!solidAt(st, x, y)) break; lx = x; ly = y; }
+      tx = lx; ty = ly;
+    }
+    if (!segSolid(st, me.x, me.y, tx, ty)) {   // the straight line crosses a hole / gap: route around it
+      const goal = tileAt(tx, ty);
+      const path = tilePath(st, myT, goal);
+      if (path && path.length > 1) {
+        let k = 1; while (k + 1 < path.length && segSolid(st, me.x, me.y, TILES[path[k + 1]].x, TILES[path[k + 1]].y)) k++;
+        tx = TILES[path[k]].x; ty = TILES[path[k]].y;
+      }
+    }
+  }
   const a = steer(st, me, tx, ty);
   out.mx = Math.cos(a); out.my = Math.sin(a);
+  if (st.mode === 'tnt' && st.ar.drag < 3) {   // ice: brake if our momentum would carry us off the floor (longer look-ahead on slippery ice)
+    const sp = Math.hypot(me.vx, me.vy), coast = sp / st.ar.drag;
+    if (sp > 60 && !out.d) {
+      const va = Math.atan2(me.vy, me.vx), look = Math.min(st.ar.drag < 3 ? 220 : 110, coast * .9 + 20);
+      let bad = false;
+      for (let r = 14; r <= look; r += 14) if (!solidAt(st, me.x + Math.cos(va) * r, me.y + Math.sin(va) * r)) { bad = true; break; }
+      if (bad) { out.mx = -me.vx / sp; out.my = -me.vy / sp; wantDash = false; }
+    }
+  }
   if (wantDash && me.cd <= 0) {
     const dl = Math.hypot(tx - me.x, ty - me.y) || 1, reach = 150;
     let safe = true; for (let k = .4; k <= 1.01; k += .3) { const t = tileAt(me.x + (tx - me.x) / dl * reach * k, me.y + (ty - me.y) / dl * reach * k); if (t < 0 || st.tiles[t] === 2) safe = false; }
