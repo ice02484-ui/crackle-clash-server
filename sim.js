@@ -33,6 +33,9 @@ const ARENAS = [
   { id: 3, name: 'Bumper Bay', sub: 'Bouncy posts', solid: () => true, drag: DRAG, acc: ACC, bumpers: bump3, safeMin: 6, tint: 3 },
   { id: 4, name: 'Ice Rink', sub: 'Slippery floor!', solid: () => true, drag: 1.7, acc: 520, bumpers: [], safeMin: 5, tint: 4 },
 ];
+// Sumo: one big round platform for up to 11 players (no hex tiles); its edge crumbles inward over time
+const SUMO_MAX = 11, SUMO_R0 = 430, SUMO_RMIN = 95, SUMO_SHRINK_AT = 6, SUMO_FAST_AT = 34, SUMO_MAXT = 80, SUMO_KB = 1.3;
+const SUMO_ARENA = { id: 5, name: 'Sumo Ring', sub: 'Push everyone off!', solid: () => true, drag: DRAG, acc: ACC, bumpers: [], safeMin: 6, tint: 5, ring: true };
 // deterministic arena order from the match seed (separate from the gameplay random numbers)
 function arenaFor(seed, round, first) {
   let s = ((seed >>> 0) ^ 0x9E3779B9) >>> 0; const perm = [0, 1, 2, 3, 4];
@@ -41,6 +44,7 @@ function arenaFor(seed, round, first) {
   return perm[(round - 1) % 5];
 }
 function applyArena(st) {
+  if (st.mode === 'sumo') { st.ar = SUMO_ARENA; st.tiles.fill(0); st.tt.fill(0); st.dirty = true; st.ring = SUMO_R0; return; }
   st.ar = ARENAS[arenaFor(st.seed0, st.round, st.first)];
   for (let i = 0; i < NT; i++) st.tiles[i] = st.ar.solid(TILES[i]) ? 0 : 2;
   st.tt.fill(0); st.dirty = true;
@@ -54,7 +58,7 @@ function tileAt(x, y) {
   return LUT[(q + N) * W2 + (r + N)];
 }
 // true if a body standing at x,y would be on a tile that still holds (solid or cracking)
-function solidAt(st, x, y) { const i = tileAt(x, y); return i >= 0 && st.tiles[i] !== 2; }
+function solidAt(st, x, y) { if (st && st.ring) return x * x + y * y < st.ring * st.ring; const i = tileAt(x, y); return i >= 0 && st.tiles[i] !== 2; }
 
 function rnd(st) { // mulberry32, state kept in the match so server and replays agree
   let t = (st.seed = (st.seed + 0x6D2B79F5) >>> 0);
@@ -65,14 +69,25 @@ function rnd(st) { // mulberry32, state kept in the match so server and replays 
 function mkPlayer(i) { return { x: 0, y: 0, vx: 0, vy: 0, f: 0, dt: 0, cd: 0, ch: 0, chd: 0, fall: 0, stun: 0, sh: 0, sw: 0 }; }
 
 /* ---------- game modes: classic (knockout), tnt (TNT tag), hide (hide & seek) ---------- */
-const MODES = ['classic', 'tnt', 'hide'];
+const MODES = ['classic', 'tnt', 'hide', 'sumo'];
 const normMode = m => MODES.includes(m) ? m : 'classic';
 const TNT_FUSE = 18, PASS_IMM = 3, HIDE_T = 60, SEEKER_VIS = 150, HIDER_VIS = 330;
-const MODE_INFO = { classic: { name: 'Classic', win: WIN }, tnt: { name: 'TNT Tag', win: 2 }, hide: { name: 'Hide & Seek', win: 2 } };
+const MODE_INFO = { classic: { name: 'Classic', win: WIN }, tnt: { name: 'TNT Tag', win: 2 }, hide: { name: 'Hide & Seek', win: 2 }, sumo: { name: 'Sumo', win: 1 } };
 // hide & seek layout: solid walls + bushes (bushes hide the hider). Symmetric so both spawns are fair.
-const HIDE_WALLS = [[0, -150, 24], [0, 150, 24], [-95, -95, 20], [95, 95, 20], [95, -95, 20], [-95, 95, 20]].map(w => ({ x: w[0], y: w[1], r: w[2] }));
-const HIDE_BUSHES = [[-235, -120], [235, 120], [-235, 120], [235, -120], [0, -245], [0, 245], [-120, 0], [120, 0], [-60, 190], [60, -190], [-60, -190], [60, 190]].map(b => ({ x: b[0], y: b[1], r: 33 }));
+// houses: walls are a chain of small posts (h: 1) with two doors each; a hider inside is under the roof (unseen from outside)
+const HIDE_HOUSES = [{ x: 0, y: -212, w: 132, h: 84, doors: 'se' }, { x: 0, y: 212, w: 132, h: 84, doors: 'nw' }];
+const HOUSE_POSTS = [];
+for (const H of HIDE_HOUSES) {
+  const x0 = H.x - H.w / 2, x1 = H.x + H.w / 2, y0 = H.y - H.h / 2, y1 = H.y + H.h / 2;
+  const side = (ax, ay, bx, by, door) => { const L = Math.hypot(bx - ax, by - ay), n = Math.round(L / 11);
+    for (let k = 0; k <= n; k++) { const x = ax + (bx - ax) * k / n, y = ay + (by - ay) * k / n; if (door && Math.hypot(x - (ax + bx) / 2, y - (ay + by) / 2) < 34) continue; if (!HOUSE_POSTS.some(q => Math.hypot(q.x - x, q.y - y) < 4)) HOUSE_POSTS.push({ x: Math.round(x), y: Math.round(y), r: 8, h: 1 }); } };
+  side(x0, y0, x1, y0, H.doors.includes('n')); side(x0, y1, x1, y1, H.doors.includes('s')); side(x0, y0, x0, y1, H.doors.includes('w')); side(x1, y0, x1, y1, H.doors.includes('e'));
+}
+const HIDE_WALLS = [[-95, -95, 20], [95, 95, 20], [95, -95, 20], [-95, 95, 20]].map(w => ({ x: w[0], y: w[1], r: w[2] })).concat(HOUSE_POSTS);
+const HIDE_BUSHES = [[-235, -120], [235, 120], [-235, 120], [235, -120], [-120, 0], [120, 0], [-165, -195], [165, 195], [165, -195], [-165, 195]].map(b => ({ x: b[0], y: b[1], r: 33 }));
 const inBush = (st, x, y) => st.bushes.some(b => Math.hypot(b.x - x, b.y - y) < b.r);
+const inHouse = (st, x, y) => { const H = st.houses || []; for (let k = 0; k < H.length; k++) if (Math.abs(x - H[k].x) < H[k].w / 2 - 4 && Math.abs(y - H[k].y) < H[k].h / 2 - 4) return k; return -1; };
+const roofHides = (st, a, b, d) => { const hb = inHouse(st, b.x, b.y); return hb >= 0 && inHouse(st, a.x, a.y) !== hb && d > 45; };
 function segHitsCircle(x1, y1, x2, y2, cx, cy, r) {
   const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy; let t = l2 ? ((cx - x1) * dx + (cy - y1) * dy) / l2 : 0; t = Math.max(0, Math.min(1, t));
   return Math.hypot(x1 + dx * t - cx, y1 + dy * t - cy) < r;
@@ -87,6 +102,7 @@ function canSee(st, viewer, target) {
     if (d > SEEKER_VIS) return false;
     if (st.walls.some(w => segHitsCircle(a.x, a.y, b.x, b.y, w.x, w.y, w.r))) return false;
     if (inBush(st, b.x, b.y) && d > 62) return false;
+    if (roofHides(st, a, b, d)) return false;
   } else {                      // the hider sees much further, but not through walls
     if (d > HIDER_VIS) return false;
     if (st.walls.some(w => segHitsCircle(a.x, a.y, b.x, b.y, w.x, w.y, w.r))) return false;
@@ -95,8 +111,8 @@ function canSee(st, viewer, target) {
 }
 function setupMode(st) {
   const md = st.mode;
-  st.walls = md === 'hide' ? HIDE_WALLS : []; st.bushes = md === 'hide' ? HIDE_BUSHES : [];
-  if (md === 'classic') return;
+  st.walls = md === 'hide' ? HIDE_WALLS : []; st.bushes = md === 'hide' ? HIDE_BUSHES : []; st.houses = md === 'hide' ? HIDE_HOUSES : [];
+  if (md === 'classic' || md === 'sumo') return;
   if (md === 'tnt') {   // rotates through all arenas exactly like Classic (applyArena already ran for this round)
     st.holder = ((st.seed0 >>> 3) + st.round) & 1; st.fuse = TNT_FUSE; st.imm = 0;
   } else {
@@ -117,6 +133,7 @@ function tagContact(st, dashing) {
 }
 function endRound(st, w) { st.rw = w; st.ph = 'over'; st.pt = OVER_T; st.ev.push(['roundEnd', w]); }
 function modeStep(st) {   // called each play step, after falls are known
+  if (st.mode === 'sumo') return sumoStep(st);
   const f0 = st.p[0].fall, f1 = st.p[1].fall, fell = f0 >= FALL_T || f1 >= FALL_T;
   if (st.mode === 'tnt') {
     st.imm = Math.max(0, st.imm - DT);
@@ -135,15 +152,46 @@ function modeStep(st) {   // called each play step, after falls are known
   if (st.left <= 0) { st.sc[hider]++; st.ev.push(['survive', hider]); endRound(st, hider); }
 }
 
+// sumo: places are handed out as players drop (ties share a place); last one standing wins. Time cap: closest to the middle wins.
+function sumoStep(st) {
+  const P = st.p, n = P.length, newly = [];
+  let alive = 0, sinking = 0;
+  for (let i = 0; i < n; i++) {
+    const p = P[i]; if (p.lhT > 0) p.lhT -= DT;
+    if (p.fall > 0) { if (!st.place[i]) newly.push(i); if (p.fall < FALL_T) sinking++; } else alive++;
+  }
+  for (const i of newly) { const p = P[i], by = p.lhT > 0 && p.lh !== i ? p.lh : -1; st.place[i] = alive + 1; if (by >= 0) st.kos[by]++; st.ev.push(['out', i, alive + 1, by]); }
+  const timeUp = st.playT >= SUMO_MAXT;
+  if (!((alive <= 1 && !sinking) || timeUp)) return;
+  let w = -1;
+  if (timeUp && alive > 1) {
+    const al = []; for (let i = 0; i < n; i++) if (!(P[i].fall > 0)) al.push(i);
+    al.sort((x, y) => Math.hypot(P[x].x, P[x].y) - Math.hypot(P[y].x, P[y].y)); al.forEach((i, k) => { st.place[i] = k + 1; }); w = al[0];
+  } else {
+    w = P.findIndex(p => !(p.fall > 0));
+    if (w < 0) { let b = 1e9; for (let i = 0; i < n; i++) if (st.place[i] < b) { b = st.place[i]; w = i; } for (let i = 0; i < n; i++) if (i !== w && st.place[i] === 1) st.place[i] = 2; }
+  }
+  st.place[w] = 1; st.sc[w] = 1; endRound(st, w);
+}
+function sumoShrink(st) {   // the edge crumbles inward: slow at first, faster later
+  if (st.playT < SUMO_SHRINK_AT) return;
+  st.ring = Math.max(SUMO_RMIN, st.ring - (st.playT > SUMO_FAST_AT ? 13 : 6.5) * DT);
+}
 const SPAWN_X = S * SQ3 * 3;
 function placePlayers(st) {
+  if (st.mode === 'sumo') {   // evenly around the ring, facing the middle
+    const n = st.p.length, a0 = (st.seed0 % 360) * Math.PI / 180;
+    st.p.forEach((p, i) => { Object.assign(p, mkPlayer(i)); const a = a0 + i / n * Math.PI * 2; p.x = Math.round(Math.cos(a) * SUMO_R0 * .62); p.y = Math.round(Math.sin(a) * SUMO_R0 * .62); p.f = a + Math.PI; });
+    return;
+  }
   st.p.forEach((p, i) => {
     Object.assign(p, mkPlayer(i));
     p.x = i ? SPAWN_X : -SPAWN_X; p.y = 0; p.f = i ? Math.PI : 0;
   });
 }
 function newMatch(seed, opts) {
-  const st = { mode: normMode(opts && opts.mode), seed: (seed >>> 0) || 1, seed0: (seed >>> 0) || 1, first: opts && opts.first != null ? opts.first : null, ar: ARENAS[0], tick: 0, ph: 'count', pt: COUNT_T, round: 1, sc: [0, 0], p: [mkPlayer(0), mkPlayer(1)],
+  const md = normMode(opts && opts.mode), n = md === 'sumo' ? Math.max(2, Math.min(SUMO_MAX, (opts.n | 0) || SUMO_MAX)) : 2;
+  const st = { mode: md, place: new Array(n).fill(0), kos: new Array(n).fill(0), ring: 0, seed: (seed >>> 0) || 1, seed0: (seed >>> 0) || 1, first: opts && opts.first != null ? opts.first : null, ar: ARENAS[0], tick: 0, ph: 'count', pt: COUNT_T, round: 1, sc: new Array(n).fill(0), p: Array.from({ length: n }, (_, i) => mkPlayer(i)),
     catch: [1e9, 1e9], caught: false, catchT: 0, tiles: new Uint8Array(NT), tt: new Float32Array(NT), orb: null, orbT: ORB_FIRST, et: 0, playT: 0, winner: -1, rw: -1, ev: [], dirty: true };
   applyArena(st); placePlayers(st); setupMode(st); return st;
 }
@@ -189,7 +237,12 @@ function movePlayer(st, p, inp, dt, ev) {
 }
 
 function collide(st) {
-  const a = st.p[0], b = st.p[1];
+  const n = st.p.length;
+  if (n === 2) return collidePair(st, 0, 1);
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) collidePair(st, i, j);
+}
+function collidePair(st, ia, ib) {
+  const a = st.p[ia], b = st.p[ib];
   if (a.fall > 0 || b.fall > 0) return;
   let dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
   if (d >= PR * 2) return;
@@ -210,7 +263,7 @@ function collide(st) {
   // A (dashing) hits B. sx = +1 when B lies on the +normal side.
   const hit = (A, B, sx) => {
     if (B.sh > 0) { B.sh = 0; A.vx = -sx * nx * 300; A.vy = -sx * ny * 300; A.stun = .18; A.dt = 0; return 3; }   // shield soaks the hit and bounces the attacker
-    const k = A.chd ? KNOCK_CH : KNOCK; B.vx += sx * nx * k; B.vy += sx * ny * k; B.stun = STUN; A.vx *= .35; A.vy *= .35; A.dt = 0; return A.chd ? 2 : 1;
+    const k = (A.chd ? KNOCK_CH : KNOCK) * (st.ring ? SUMO_KB : 1); B.lh = A === a ? ia : ib; B.lhT = 3; B.vx += sx * nx * k; B.vy += sx * ny * k; B.stun = STUN; A.vx *= .35; A.vy *= .35; A.dt = 0; return A.chd ? 2 : 1;
   };
   if (tag) { tagContact(st, a.dt > 0 || b.dt > 0); }
   else if (a.dt > 0 && !(b.dt > 0)) power = hit(a, b, 1);
@@ -219,7 +272,7 @@ function collide(st) {
     a.vx -= nx * 220; a.vy -= ny * 220; b.vx += nx * 220; b.vy += ny * 220; a.dt = b.dt = 0; a.stun = b.stun = STUN * .6; power = 1;
   }
   const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
-  if (power === 1 || power === 2) { // hard hits crack the floor at the impact point (charged hits crack a whole patch)
+  if (!st.ring && (power === 1 || power === 2)) { // hard hits crack the floor at the impact point (charged hits crack a whole patch)
     const c = tileAt(cx, cy); crack(st, c);
     if (power > 1 && c >= 0) for (let i = 0; i < NT; i++) if (Math.hypot(TILES[i].x - TILES[c].x, TILES[i].y - TILES[c].y) < S * 2) crack(st, i);
   }
@@ -249,9 +302,11 @@ function step(st, ins) {
   }
   // play
   st.playT += DT;
-  for (let i = 0; i < 2; i++) movePlayer(st, st.p[i], ins && ins[i], DT, ev);
+  const NP = st.p.length;
+  for (let i = 0; i < NP; i++) movePlayer(st, st.p[i], ins && ins[i], DT, ev);
   collide(st);
-  if (st.playT > (st.mode === 'tnt' ? 13 : ERODE_START) && st.mode !== 'hide') {
+  if (st.mode === 'sumo') sumoShrink(st);
+  else if (st.playT > (st.mode === 'tnt' ? 13 : ERODE_START) && st.mode !== 'hide') {
     st.et -= DT;
     if (st.et <= 0) {
       st.et = st.playT > ERODE_FAST_AT ? ERODE_FAST : ERODE_EVERY;
@@ -261,7 +316,7 @@ function step(st, ins) {
     }
   }
   // shockwave: armed by a pickup, fires when the dash it was used on ends (or hits)
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 2 && !st.ring; i++) {
     const p = st.p[i];
     if (p.sw === 2 && p.dt <= 0 && p.fall <= 0) {
       p.sw = 0; const o = st.p[1 - i], d = Math.hypot(o.x - p.x, o.y - p.y); let hitO = 0;
@@ -294,7 +349,7 @@ function step(st, ins) {
     }
   }
   // falls
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < NP; i++) {
     const p = st.p[i];
     if (p.fall > 0) p.fall += DT;
     else if (p.dt <= 0 && !solidAt(st, p.x, p.y)) { p.fall = DT; p.dt = 0; ev.push(['fall', i]); }
@@ -309,6 +364,7 @@ function step(st, ins) {
   }
 }
 function matchOver(st) {
+  if (st.mode === 'sumo') return true;   // one round: last one standing
   if (st.mode === 'hide') {   // always two rounds (one per role); a 2-0 lead ends it
     if (st.round >= 2) return true;
     return false;
@@ -318,6 +374,7 @@ function matchOver(st) {
 }
 // final winner incl. hide & seek tie-break: fastest catch wins (Infinity = never caught)
 function finalWinner(st) {
+  if (st.mode === 'sumo') return st.rw;
   if (st.sc[0] !== st.sc[1]) return st.sc[0] > st.sc[1] ? 0 : 1;
   if (st.mode === 'hide' && st.catch[0] !== st.catch[1]) return st.catch[0] < st.catch[1] ? 0 : 1;
   return -1;
@@ -342,9 +399,15 @@ const HIDE_NODES = (() => {
   for (const g of gaps) add(Math.cos(g * Math.PI / 180) * 215, Math.sin(g * Math.PI / 180) * 215);
   for (const g of [60, 120, 240, 300]) for (const r of [72, 112]) add(Math.cos(g * Math.PI / 180) * r, Math.sin(g * Math.PI / 180) * r);
   for (const b of HIDE_BUSHES) add(b.x, b.y);
+  for (const H of HIDE_HOUSES) {   // inside (2 spots) + both sides of each door
+    add(H.x - 32, H.y); add(H.x + 32, H.y);
+    for (const dr of H.doors) { const v = { n: [0, -1], s: [0, 1], w: [-1, 0], e: [1, 0] }[dr], ex = H.w / 2, ey = H.h / 2; const bx = H.x + v[0] * ex, by = H.y + v[1] * ey; add(bx - v[0] * 24, by - v[1] * 24); add(bx + v[0] * 30, by + v[1] * 30); }
+  }
   return out;
 })();
 const hSegWall = (x1, y1, x2, y2) => HIDE_WALLS.some(w => segHitsCircle(x1, y1, x2, y2, w.x, w.y, w.r + PR * .6));
+const NH = HIDE_NODES.length, HIDE_BLK = new Uint8Array(NH * NH);   // static walls: node-to-node blocking computed once
+for (let u = 0; u < NH; u++) for (let v = 0; v < NH; v++) HIDE_BLK[u * NH + v] = hSegWall(HIDE_NODES[u][0], HIDE_NODES[u][1], HIDE_NODES[v][0], HIDE_NODES[v][1]) ? 1 : 0;
 // shortest route (node graph) from (sx,sy) to (gx,gy) that avoids walls, preferring to keep walls between the route and the seeker `sk`
 function hidePath(sx, sy, gx, gy, sk) {
   const nodes = HIDE_NODES.concat([[sx, sy], [gx, gy]]), S0 = nodes.length - 2, G0 = nodes.length - 1, n = nodes.length;
@@ -354,7 +417,7 @@ function hidePath(sx, sy, gx, gy, sk) {
     if (u < 0 || dist[u] >= 1e9) break; done[u] = true;
     for (let v = 0; v < n; v++) {
       if (done[v] || v === u) continue;
-      const a = nodes[u], b = nodes[v]; if (hSegWall(a[0], a[1], b[0], b[1])) continue;
+      const a = nodes[u], b = nodes[v]; if (u < NH && v < NH ? HIDE_BLK[u * NH + v] : hSegWall(a[0], a[1], b[0], b[1])) continue;
       let c = Math.hypot(b[0] - a[0], b[1] - a[1]);
       if (sk) { const ds = Math.hypot((a[0] + b[0]) / 2 - sk.x, (a[1] + b[1]) / 2 - sk.y); if (ds < 130) c += (130 - ds) * 6; }
       if (dist[u] + c < dist[v]) { dist[v] = dist[u] + c; prev[v] = u; }
@@ -370,6 +433,7 @@ function seenAt(st, sk, x, y) {
   if (d > SEEKER_VIS) return false;
   if (st.walls.some(w => segHitsCircle(sk.x, sk.y, x, y, w.x, w.y, w.r))) return false;
   if (inBush(st, x, y) && d > 62) return false;
+  if (roofHides(st, sk, { x, y }, d)) return false;
   return true;
 }
 // hider bot: choose a hiding spot (bush preferred) to sneak to, with a route through the wall gaps that stays out of the seeker's sight
@@ -476,8 +540,9 @@ function modeBot(st, i, skill, mem) {
     if (i === st.seeker) {
       const sees = canSee(st, i, 1 - i);
       if (sees) { mem.lx = op.x; mem.ly = op.y; mem.seen = mem.t; }
-      if (mem.sr !== st.round) { mem.sr = st.round; mem.vis = new Array(st.bushes.length).fill(-99); mem.tgt = null; mem.lx = null; }
-      st.bushes.forEach((b, k) => { if (Math.hypot(b.x - me.x, b.y - me.y) < 150 && !st.walls.some(w => segHitsCircle(me.x, me.y, b.x, b.y, w.x, w.y, w.r))) mem.vis[k] = mem.t; });
+      const SP = st.bushes.concat(st.houses.map(h => ({ x: h.x, y: h.y, r: 30 })));
+      if (mem.sr !== st.round) { mem.sr = st.round; mem.vis = new Array(SP.length).fill(-99); mem.tgt = null; mem.lx = null; }
+      SP.forEach((b, k) => { if (Math.hypot(b.x - me.x, b.y - me.y) < 150 && !st.walls.some(w => segHitsCircle(me.x, me.y, b.x, b.y, w.x, w.y, w.r))) mem.vis[k] = mem.t; });
       const d = Math.hypot(op.x - me.x, op.y - me.y);
       if (sees) {
         tx = op.x + op.vx * .15; ty = op.y + op.vy * .15;
@@ -486,19 +551,22 @@ function modeBot(st, i, skill, mem) {
         // go to last seen spot, else search the bush that has gone unchecked the longest (systematic search)
         if (mem.lx != null && Math.hypot(mem.lx - me.x, mem.ly - me.y) > 30 && mem.t - mem.seen < 6) { tx = mem.lx; ty = mem.ly; }
         else {
-          const arrived = mem.tgt != null && Math.hypot(st.bushes[mem.tgt].x - me.x, st.bushes[mem.tgt].y - me.y) < 40;
+          const arrived = mem.tgt != null && Math.hypot(SP[mem.tgt].x - me.x, SP[mem.tgt].y - me.y) < 40;
           if (mem.tgt == null || arrived) {
             let bs = -1e9, bi = 0;
-            for (let k = 0; k < st.bushes.length; k++) {
+            for (let k = 0; k < SP.length; k++) {
               if (k === mem.tgt && arrived) continue;
-              const b = st.bushes[k], dm = Math.hypot(b.x - me.x, b.y - me.y);
-              const sc = rnd(st) * 400 - dm * .3;   // casual search: wanders between bushes
+              const b = SP[k], dm = Math.hypot(b.x - me.x, b.y - me.y);
+              const sc = rnd(st) * 400 - dm * .3 - (k >= st.bushes.length ? 120 : 0);   // casual search: wanders between bushes
               if (sc > bs) { bs = sc; bi = k; }
             }
             mem.tgt = bi;
           }
-          tx = st.bushes[mem.tgt].x; ty = st.bushes[mem.tgt].y;
+          tx = SP[mem.tgt].x; ty = SP[mem.tgt].y;
         }
+      }
+      if (hSegWall(me.x, me.y, tx, ty)) {   // a house wall is in the way: walk round to the door
+        const pth = hidePath(me.x, me.y, tx, ty, null); const nx = pth.find(q => Math.hypot(q[0] - me.x, q[1] - me.y) > 18); if (nx) { tx = nx[0]; ty = nx[1]; }
       }
     } else {
       // hider: hide in the bush farthest from the seeker; when the seeker closes in, sneak to another bush through the gaps in the wall ring (keeps walls between them)
@@ -527,7 +595,7 @@ function modeBot(st, i, skill, mem) {
           const n = HIDE_NODES[k], dn = Math.hypot(n[0] - me.x, n[1] - me.y);
           if (dn < (away ? 90 : 30) || Math.hypot(n[0], n[1]) > 272) continue;
           if (seenAt(st, op, n[0], n[1]) || seenAt(st, sk, n[0], n[1])) continue;
-          const bush = inBush(st, n[0], n[1]);
+          const bush = inBush(st, n[0], n[1]) || inHouse(st, n[0], n[1]) >= 0;
           const path = hidePath(me.x, me.y, n[0], n[1], null);
           let vis = 0, samples = 0, close = 0, px = me.x, py = me.y;
           for (const q of path) {
@@ -540,7 +608,7 @@ function modeBot(st, i, skill, mem) {
         }
         mem.spot = best; mem.spotPath = bp ? bp.slice() : []; mem.cool = .8;
       };
-      const here = inBush(st, me.x, me.y);
+      const here = inBush(st, me.x, me.y) || inHouse(st, me.x, me.y) >= 0;
       if (hidden && here && d > 215) { mem.reloc = false; out.mx = out.my = 0; return out; }   // safely hidden in a bush: stay put
       if (hidden && here && !mem.reloc) { mem.reloc = true; pickSpot(true); }   // the seeker is closing in: slip away to another hiding spot while still unseen
       const spotBad = !mem.spot || seenAt(st, op, mem.spot[0], mem.spot[1]);
@@ -606,7 +674,48 @@ function modeBot(st, i, skill, mem) {
 
 /* ---------- bot opponent ---------- */
 // skill 0..1. mem is per-bot scratch state. Returns {mx, my, d}.
+// sumo bot: pick a rival (near + close to the edge), get behind it relative to the middle and dash it outward; never dash off the edge
+function sumoBot(st, i, skill, mem) {
+  const me = st.p[i], P = st.p, out = mem.out || (mem.out = { mx: 0, my: 0, d: 0 });
+  out.d = 0;
+  if (st.ph !== 'play' || me.fall > 0) { out.mx = out.my = 0; return out; }
+  mem.t = (mem.t || 0) + DT;
+  if (mem.wob == null) { mem.wob = rnd(st) * 6; mem.think = 0; mem.tg = -1; mem.aim = 0; mem.rtAt = 0; }
+  mem.think -= DT; if (mem.think > 0) return out;
+  mem.think = (.05 + (1 - skill) * .13) * (.6 + rnd(st) * .8);
+  const R = st.ring, rm = Math.hypot(me.x, me.y) || 1;
+  if (mem.tg < 0 || P[mem.tg].fall > 0 || mem.t > mem.rtAt) {
+    let bs = -1e9; mem.tg = -1;
+    for (let j = 0; j < P.length; j++) { if (j === i || P[j].fall > 0) continue; const o = P[j]; const sc = -Math.hypot(o.x - me.x, o.y - me.y) + Math.hypot(o.x, o.y) * .5 + rnd(st) * 90; if (sc > bs) { bs = sc; mem.tg = j; } }
+    mem.rtAt = mem.t + 1 + rnd(st) * 1.5;
+  }
+  let tx = me.x * .5, ty = me.y * .5, dash = false;
+  if (mem.tg >= 0) {
+    const o = P[mem.tg], ro = Math.hypot(o.x, o.y) || 1, ex = o.x / ro, ey = o.y / ro, dO = Math.hypot(o.x - me.x, o.y - me.y) || 1;
+    tx = o.x - ex * (48 + (1 - skill) * 25); ty = o.y - ey * (48 + (1 - skill) * 25);
+    const align = ((o.x - me.x) * ex + (o.y - me.y) * ey) / dO;
+    if (dO < 120 + skill * 50 && me.cd <= 0 && (align > .45 - skill * .3 || ro > R - 70) && rnd(st) < .3 + skill * .5) { tx = o.x + o.vx * .1; ty = o.y + o.vy * .1; dash = true; mem.aim = (rnd(st) - .5) * (1 - skill) * .8; }
+    else if (dO < 60) { tx = o.x; ty = o.y; }
+  }
+  for (let j = 0; j < P.length; j++) {   // dodge a rival dashing at us (sidestep toward the middle)
+    const o = P[j]; if (j === i || !(o.dt > 0) || o.fall > 0) continue;
+    const dx = me.x - o.x, dy = me.y - o.y, d = Math.hypot(dx, dy) || 1;
+    if (d < 150 && (o.vx * dx + o.vy * dy) / d > 300 && rnd(st) < skill * .8) { let px = -dy / d, py = dx / d; if (px * me.x + py * me.y > 0) { px = -px; py = -py; } tx = me.x + px * 90; ty = me.y + py * 90; dash = me.cd <= 0 && rnd(st) < skill * .4; mem.aim = 0; break; }
+  }
+  const vOut = (me.vx * me.x + me.vy * me.y) / rm;
+  if (rm > R - 70 || rm + Math.max(0, vOut) * .45 > R - 28) { tx = me.x * .3; ty = me.y * .3; dash = false; }   // edge: back to the middle
+  const tr = Math.hypot(tx, ty); if (tr > R - 50 && !dash) { tx *= (R - 50) / tr; ty *= (R - 50) / tr; }
+  const dx = tx - me.x, dy = ty - me.y, dl = Math.hypot(dx, dy);
+  if (dl > 4) { const a = Math.atan2(dy, dx) + (dash ? mem.aim : Math.sin(mem.t * 1.7 + mem.wob) * .15 * (1 - skill)); out.mx = Math.cos(a) * Math.min(1, dl / 40); out.my = Math.sin(a) * Math.min(1, dl / 40); }
+  else out.mx = out.my = 0;
+  if (dash) {
+    const ml = Math.hypot(out.mx, out.my) || 1, reach = me.ch ? 220 : 150, ex = me.x + out.mx / ml * reach, ey = me.y + out.my / ml * reach;
+    if (ex * ex + ey * ey < (R - 30) * (R - 30)) out.d = 1;
+  }
+  return out;
+}
 function botInput(st, i, skill, mem) {
+  if (st.mode === 'sumo') return sumoBot(st, i, skill, mem);
   if (st.mode && st.mode !== 'classic') return modeBot(st, i, skill, mem);
   const me = st.p[i], op = st.p[1 - i];
   mem.t = (mem.t || 0) + DT;
@@ -706,4 +815,4 @@ function botInput(st, i, skill, mem) {
   return out;
 }
 
-module.exports = { PASS_IMM, HIDE_NODES, hidePath, SEEKER_VIS, HIDER_VIS, MODES, normMode, MODE_INFO, canSee, inBush, finalWinner, TNT_FUSE, HIDE_T, HIDE_WALLS, HIDE_BUSHES, ARENAS, arenaFor, canTake, BR, SH_T, SHOCK_R, DT, S, N, SQ3, PR, TILES, NT, WIN, COUNT_T, OVER_T, FALL_T, DASH_CD, CRACK_T, tileAt, solidAt, newMatch, resetRound, step, movePlayer, collide, packPlayer, unpackPlayer, tilesStr, botInput, rnd };
+module.exports = { SUMO_MAX, SUMO_R0, SUMO_RMIN, SUMO_ARENA, HIDE_HOUSES, inHouse, PASS_IMM, HIDE_NODES, hidePath, SEEKER_VIS, HIDER_VIS, MODES, normMode, MODE_INFO, canSee, inBush, finalWinner, TNT_FUSE, HIDE_T, HIDE_WALLS, HIDE_BUSHES, ARENAS, arenaFor, canTake, BR, SH_T, SHOCK_R, DT, S, N, SQ3, PR, TILES, NT, WIN, COUNT_T, OVER_T, FALL_T, DASH_CD, CRACK_T, tileAt, solidAt, newMatch, resetRound, step, movePlayer, collide, packPlayer, unpackPlayer, tilesStr, botInput, rnd };

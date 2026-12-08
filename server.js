@@ -124,8 +124,9 @@ function onMsg(c, raw) {
   switch (m.t) {
     case 'in': {
       const r = c.room; if (!r || !r.match || r.match.done) return;
-      r.match.inq[c.slot].push({ s: clampInt(m.s, 0, 1e9, 0), mx: Math.max(-1, Math.min(1, +m.x || 0)), my: Math.max(-1, Math.min(1, +m.y || 0)), d: m.d ? 1 : 0 });
-      if (r.match.inq[c.slot].length > 30) r.match.inq[c.slot].shift();
+      const q = r.match.inq[c.slot]; if (!q) return;
+      const push = (s, x, y, d) => { q.push({ s: clampInt(s, 0, 1e9, 0), mx: Math.max(-1, Math.min(1, +x || 0)), my: Math.max(-1, Math.min(1, +y || 0)), d: d ? 1 : 0 }); if (q.length > 30) q.shift(); };
+      if (Array.isArray(m.b)) { for (const e of m.b.slice(0, 4)) if (Array.isArray(e)) push(e[0], e[1], e[2], e[3]); } else push(m.s, m.x, m.y, m.d);
       break;
     }
     case 'hello':
