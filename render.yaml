@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: crackle-clash-server
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
